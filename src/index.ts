@@ -24,6 +24,8 @@ import {
   listSourcebooks,
   searchProvisions,
   getProvision,
+  getProvisionSections,
+  getProvisionAttachments,
   searchEnforcement,
   checkProvisionCurrency,
 } from "./db.js";
@@ -230,9 +232,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             `Provision not found: ${parsed.sourcebook} ${parsed.reference}`,
           );
         }
+        const sections = getProvisionSections(provision.id);
+        const attachments = getProvisionAttachments(provision.id).map((a) => ({
+          url: a.url,
+          mime_type: a.mime_type,
+          filename: a.filename,
+          pages: a.pages,
+          bytes: a.bytes,
+          has_extracted_text: a.text != null && !a.text.startsWith("["),
+        }));
         const p = provision as unknown as Record<string, unknown>;
         return textContent({
           ...p,
+          sections,
+          attachments,
           _citation: buildCitation(
             String(p.reference ?? parsed.reference),
             String(p.title ?? p.reference ?? parsed.reference),
