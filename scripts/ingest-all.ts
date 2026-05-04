@@ -51,6 +51,10 @@ const PDF_DELAY_MS = 1200;
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 // Truncate extracted PDF text to keep DB size reasonable.
 const MAX_PDF_TEXT_CHARS = 200_000;
+// Quality gate: if pdfjs returns fewer than this per page, the PDF is likely
+// scanned/image-only or extraction failed. Norwegian rundskriv are typeset
+// documents and easily yield 1000+ chars/page; 80 is a generous floor.
+const MIN_PDF_CHARS_PER_PAGE = 80;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -144,19 +148,53 @@ async function fetchHtml(url: string): Promise<string> {
   return res.text();
 }
 
+/**
+ * Fetch a binary resource with bounded retries on transient errors.
+ * Retries on network errors and HTTP 429/5xx with exponential backoff;
+ * 4xx other than 429 fail fast (the URL is wrong or gone, not flaky).
+ */
 async function fetchBuffer(
   url: string,
+  retries = 3,
 ): Promise<{ buffer: Buffer; bytes: number; contentType: string | null }> {
-  const res = await fetch(url, {
-    headers: { "User-Agent": USER_AGENT },
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  return {
-    buffer: buf,
-    bytes: buf.length,
-    contentType: res.headers.get("content-type"),
-  };
+  let lastErr: Error | null = null;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: { "User-Agent": USER_AGENT },
+      });
+      if (!res.ok) {
+        const transient = res.status === 429 || res.status >= 500;
+        const err = new Error(`HTTP ${res.status} for ${url}`);
+        if (!transient) throw err; // permanent → don't retry
+        lastErr = err;
+      } else {
+        const buf = Buffer.from(await res.arrayBuffer());
+        return {
+          buffer: buf,
+          bytes: buf.length,
+          contentType: res.headers.get("content-type"),
+        };
+      }
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      // Permanent HTTP errors thrown above (status not in 429/5xx) bubble up.
+      const msg = lastErr.message;
+      const m = msg.match(/HTTP (\d+)/);
+      if (m && m[1]) {
+        const status = parseInt(m[1], 10);
+        if (status !== 429 && status < 500) throw lastErr;
+      }
+    }
+    if (attempt < retries) {
+      const backoff = 2000 * 2 ** (attempt - 1); // 2s, 4s, 8s
+      console.warn(
+        `  fetchBuffer attempt ${attempt}/${retries} failed (${lastErr?.message}); retrying in ${backoff}ms`,
+      );
+      await sleep(backoff);
+    }
+  }
+  throw lastErr ?? new Error(`fetchBuffer exhausted retries for ${url}`);
 }
 
 // ── Date / metadata helpers ─────────────────────────────────────────────────
@@ -318,11 +356,30 @@ async function ingestPdfAttachment(
       return { ok: false, chars: 0, pages: 0, err: `too large (${bytes} bytes)` };
     }
     const { text, pages } = await extractPdfText(buffer);
+
+    // Quality gate: a typeset PDF should easily exceed ~1000 chars/page.
+    // Falling well below that suggests the PDF is image-only (scanned) or
+    // pdfjs failed to extract a text layer. Surface as a warning so it's
+    // visible in the ingest log; we still store what we got, since even a
+    // small amount of text (titles, headers) is better than nothing.
+    const charsPerPage = pages > 0 ? text.length / pages : 0;
+    const lowDensity = pages > 0 && charsPerPage < MIN_PDF_CHARS_PER_PAGE;
+    if (lowDensity) {
+      console.warn(
+        `  ⚠ Low-density PDF for provision ${provisionId}: ${text.length} chars / ${pages} pages = ${charsPerPage.toFixed(0)} c/p — likely scanned or text-layer-less. ${attachment.url}`,
+      );
+    }
+
     let stored = text;
     if (stored.length > MAX_PDF_TEXT_CHARS) {
       stored =
         stored.slice(0, MAX_PDF_TEXT_CHARS) +
         `\n\n[Truncated — full PDF (${pages} pages) at ${attachment.url}]`;
+    }
+    if (lowDensity) {
+      stored =
+        `[Low text density: ${text.length} chars across ${pages} pages — PDF is likely scanned. The text below may be incomplete.]\n\n` +
+        stored;
     }
     insertAttachment.run(
       provisionId,
@@ -333,7 +390,7 @@ async function ingestPdfAttachment(
       pages,
       bytes,
     );
-    return { ok: true, chars: text.length, pages };
+    return { ok: !lowDensity, chars: text.length, pages };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     insertAttachment.run(
